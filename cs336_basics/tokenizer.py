@@ -2,6 +2,9 @@ import regex as re
 import time
 import os
 from typing import BinaryIO
+from tqdm import tqdm
+from collections import defaultdict
+import multiprocessing as mp
 # import concurrent.futures.ProcessPoolExecutor
 
 def find_chunk_boundaries(
@@ -50,14 +53,15 @@ def find_chunk_boundaries(
     # Make sure all boundaries are unique, but might be fewer than desired_num_chunks
     return sorted(set(chunk_boundaries))
 
-def pretoken_sequential(file : BinaryIO, boundaries : list[int], special_tokens) -> dict[str, int]:
+def pretoken_sequential(file : BinaryIO, boundaries : list[int], boundary_indexes : list[int], special_tokens) -> dict[str, int]:
     "pretoken without parallization"
         
     pretokens_dict = dict()
     special_tokens_esc = [re.escape(special_token) for special_token in special_tokens]
     PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""" # The GPT2-style Pattern
     
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
+    for i in boundary_indexes:
+        start, end = boundaries[i], boundaries[i + 1]
         file.seek(start)
         chunk = file.read(end - start).decode("utf-8", errors="ignore")
         pattern = "|".join(special_tokens_esc)
@@ -68,7 +72,7 @@ def pretoken_sequential(file : BinaryIO, boundaries : list[int], special_tokens)
             chunks_split = [chunk]
             print("WARNING: the special tokens are empty.")
             
-        for chunk in chunks_split:
+        for chunk in tqdm(chunks_split, desc = f"Pretokenize Chunk {i}", position = i):
             chunk_pretokens = re.finditer(PAT, chunk)
             
             for pretoken in chunk_pretokens:
@@ -79,7 +83,30 @@ def pretoken_sequential(file : BinaryIO, boundaries : list[int], special_tokens)
                     pretokens_dict[pretoken_string] = 1
     
     return pretokens_dict
-        
+
+def pretoken_worker(input_path : str, boundaries : list[int], boundary_indexes : list[int], special_tokens):
+    # single-thread worker for pretoken_parallel
+    # As a wrapper of pretoken_sequential
+    with open(input_path, 'rb') as f:
+        pretokens_dict = pretoken_sequential(f, boundaries, boundary_indexes, special_tokens)
+    return pretokens_dict
+
+def pretoken_parallel(input_path : str, boundaries : list[int], special_tokens, num_of_process) -> dict[str, int]:
+
+    # Multiprocessing
+    inputs = [(input_path, boundaries, [boundary_idx], special_tokens) for boundary_idx in list(range(len(boundaries) - 1))] # one worker, one chunk
+    tqdm_lock = tqdm.get_lock()
+    with mp.Pool(processes = num_of_process, initializer = tqdm.set_lock, initargs=(tqdm_lock, )) as pool:
+        pretokens_dicts = pool.starmap(pretoken_worker, inputs)
+    
+    # union the results from multiprocessing
+    res_dict = defaultdict(lambda : 0)
+    for pretokens_dict in pretokens_dicts:
+        for pretoken, counts in pretokens_dict.items():
+            res_dict[pretoken] += counts
+    
+    return res_dict
+
 def train_bpe(input_path : str, vocab_size: int, special_tokens :  list[str]) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     num_of_process = 8
     
@@ -91,14 +118,14 @@ def train_bpe(input_path : str, vocab_size: int, special_tokens :  list[str]) ->
         print(f"Find the Boundaries {boundaries} in time")
 
         start_time = time.perf_counter()
-        pretokens = pretoken_sequential(f, boundaries, special_tokens)
+        pretokens = pretoken_parallel(input_path, boundaries, special_tokens, num_of_process=num_of_process)
         end_time = time.perf_counter()
-        print(f"pretokenization done in {end_time - start_time} seconds")
+        tqdm.write(f"\n \n \npretokenization done in {end_time - start_time} seconds")
     return None
 
 if __name__ == "__main__":
     special_tokens = ["<|endoftext|>"]
     vocab_size = 2000
-    input_path = "/home/xiang/stanford-cs336/cs336-assignment1-basics/data/TinyStoriesV2-GPT4-valid.txt"
+    input_path = "/home/xiang/stanford-cs336/cs336-assignment1-basics/data/TinyStoriesV2-GPT4-train.txt"
     
     train_bpe(input_path, vocab_size, special_tokens)
